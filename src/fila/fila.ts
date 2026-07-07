@@ -73,6 +73,35 @@ export class Fila {
     return cru ? (JSON.parse(cru) as Job<TPayload>) : null;
   }
 
+  /** Move os agendados vencidos de volta para prontos. Devolve quantos moveu. */
+  async promover(limite = 100): Promise<number> {
+    return this.redis.filaPromover(
+      this.chaves.agendados,
+      this.chaves.prontos,
+      this.chaves.job(''),
+      String(Date.now()),
+      String(limite),
+    );
+  }
+
+  async completar(id: string): Promise<void> {
+    await this.redis.filaCompletar(this.chaves.processando, this.chaves.job(id), id);
+  }
+
+  /** Reagenda com backoff se ainda houver tentativa; senão manda para a DLQ. */
+  async falhar(id: string, backoffMs: number, erro: string): Promise<'reagendado' | 'morto'> {
+    const resultado = await this.redis.filaFalhar(
+      this.chaves.processando,
+      this.chaves.job(id),
+      this.chaves.agendados,
+      this.chaves.dlq,
+      id,
+      String(Date.now() + backoffMs),
+      erro,
+    );
+    return resultado === 'morto' ? 'morto' : 'reagendado';
+  }
+
   async buscarJob<TPayload = unknown>(id: string): Promise<Job<TPayload> | null> {
     const cru = await this.redis.get(this.chaves.job(id));
     return cru ? (JSON.parse(cru) as Job<TPayload>) : null;
