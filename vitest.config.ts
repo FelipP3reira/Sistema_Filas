@@ -3,6 +3,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     environment: 'node',
+    setupFiles: ['tests/setup.ts'],
     // Os testes compartilham o Redis; rodar arquivos em paralelo geraria corrida
     // na limpeza entre eles.
     fileParallelism: false,
