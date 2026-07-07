@@ -1,8 +1,8 @@
 import type { Redis } from 'ioredis';
 
 // Cada operação do mecanismo é um script Lua: roda atômico no Redis, então
-// dois workers nunca enxergam o mesmo job "livre" ao mesmo tempo e o produtor
-// nunca meio-grava um job.
+// dois workers nunca enxergam o mesmo job "livre" ao mesmo tempo e nada fica
+// meio-gravado.
 
 // KEYS: [idempotencia, job, prontos, agendados]
 // ARGV: [id, jobJson, score, processarApos, agora]
@@ -25,7 +25,7 @@ return ARGV[1]
 // KEYS: [prontos, processando, prefixoJob]
 // ARGV: [leaseDeadline]
 // Tira o job mais prioritário de prontos e o põe em processando com deadline
-// de lease. Devolve o JSON do job (atualizado) ou nil se a fila está vazia.
+// de lease. Devolve o JSON do job (tentativa incrementada) ou nil.
 const RESERVAR = `
 local pop = redis.call('ZPOPMIN', KEYS[1])
 if #pop == 0 then
@@ -46,6 +46,63 @@ redis.call('ZADD', KEYS[2], ARGV[1], id)
 return atualizado
 `;
 
+// KEYS: [agendados, prontos, prefixoJob]
+// ARGV: [agora, limite]
+// Move os agendados já vencidos de volta para prontos. Devolve quantos moveu.
+const PROMOVER = `
+local vencidos = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
+local movidos = 0
+for _, id in ipairs(vencidos) do
+  local chaveJob = KEYS[3] .. id
+  local cru = redis.call('GET', chaveJob)
+  if cru then
+    local job = cjson.decode(cru)
+    job['estado'] = 'aguardando'
+    redis.call('SET', chaveJob, cjson.encode(job))
+    local score = job['prioridade'] * 1e13 + job['criadoEm']
+    redis.call('ZADD', KEYS[2], score, id)
+  end
+  redis.call('ZREM', KEYS[1], id)
+  movidos = movidos + 1
+end
+return movidos
+`;
+
+// KEYS: [processando, job]
+// ARGV: [id]
+const COMPLETAR = `
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('DEL', KEYS[2])
+return 1
+`;
+
+// KEYS: [processando, job, agendados, dlq]
+// ARGV: [id, processarApos, erro]
+// Ainda tem tentativa? reagenda (backoff já veio no processarApos). Esgotou?
+// vai pra dead-letter. A decisão é atômica e olha o tentativas atual do job.
+const FALHAR = `
+local cru = redis.call('GET', KEYS[2])
+if not cru then
+  return 'ausente'
+end
+local job = cjson.decode(cru)
+redis.call('ZREM', KEYS[1], ARGV[1])
+if job['tentativas'] < job['maxTentativas'] then
+  job['estado'] = 'agendado'
+  job['processarApos'] = tonumber(ARGV[2])
+  job['ultimoErro'] = ARGV[3]
+  redis.call('SET', KEYS[2], cjson.encode(job))
+  redis.call('ZADD', KEYS[3], ARGV[2], ARGV[1])
+  return 'reagendado'
+else
+  job['estado'] = 'morto'
+  job['ultimoErro'] = ARGV[3]
+  redis.call('SET', KEYS[2], cjson.encode(job))
+  redis.call('RPUSH', KEYS[4], ARGV[1])
+  return 'morto'
+end
+`;
+
 export interface RedisComScripts extends Redis {
   filaEnfileirar(
     chaveIdem: string,
@@ -64,10 +121,30 @@ export interface RedisComScripts extends Redis {
     prefixoJob: string,
     leaseDeadline: string,
   ): Promise<string | null>;
+  filaPromover(
+    agendados: string,
+    prontos: string,
+    prefixoJob: string,
+    agora: string,
+    limite: string,
+  ): Promise<number>;
+  filaCompletar(processando: string, chaveJob: string, id: string): Promise<number>;
+  filaFalhar(
+    processando: string,
+    chaveJob: string,
+    agendados: string,
+    dlq: string,
+    id: string,
+    processarApos: string,
+    erro: string,
+  ): Promise<string>;
 }
 
 export function registrarScripts(redis: Redis): RedisComScripts {
   redis.defineCommand('filaEnfileirar', { numberOfKeys: 4, lua: ENFILEIRAR });
   redis.defineCommand('filaReservar', { numberOfKeys: 3, lua: RESERVAR });
+  redis.defineCommand('filaPromover', { numberOfKeys: 3, lua: PROMOVER });
+  redis.defineCommand('filaCompletar', { numberOfKeys: 2, lua: COMPLETAR });
+  redis.defineCommand('filaFalhar', { numberOfKeys: 4, lua: FALHAR });
   return redis as RedisComScripts;
 }
