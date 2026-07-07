@@ -88,6 +88,18 @@ export class Fila {
     await this.redis.filaCompletar(this.chaves.processando, this.chaves.job(id), id);
   }
 
+  /** Devolve à fila os jobs cujo lease venceu (worker caiu). Retorna a contagem. */
+  async recuperarExpirados(limite = 100): Promise<number> {
+    return this.redis.filaRecuperar(
+      this.chaves.processando,
+      this.chaves.prontos,
+      this.chaves.dlq,
+      this.chaves.job(''),
+      String(Date.now()),
+      String(limite),
+    );
+  }
+
   /** Reagenda com backoff se ainda houver tentativa; senão manda para a DLQ. */
   async falhar(id: string, backoffMs: number, erro: string): Promise<'reagendado' | 'morto'> {
     const resultado = await this.redis.filaFalhar(

@@ -103,6 +103,37 @@ else
 end
 `;
 
+// KEYS: [processando, prontos, dlq, prefixoJob]
+// ARGV: [agora, limite]
+// Jobs cujo lease venceu = worker provavelmente caiu no meio. Devolve para
+// prontos (respeitando maxTentativas) ou manda para a DLQ. Devolve quantos.
+const RECUPERAR = `
+local vencidos = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
+local recuperados = 0
+for _, id in ipairs(vencidos) do
+  redis.call('ZREM', KEYS[1], id)
+  local chaveJob = KEYS[4] .. id
+  local cru = redis.call('GET', chaveJob)
+  if cru then
+    local job = cjson.decode(cru)
+    if job['tentativas'] < job['maxTentativas'] then
+      job['estado'] = 'aguardando'
+      job['ultimoErro'] = 'lease expirado (worker provavelmente caiu)'
+      redis.call('SET', chaveJob, cjson.encode(job))
+      local score = job['prioridade'] * 1e13 + job['criadoEm']
+      redis.call('ZADD', KEYS[2], score, id)
+    else
+      job['estado'] = 'morto'
+      job['ultimoErro'] = 'lease expirado e tentativas esgotadas'
+      redis.call('SET', chaveJob, cjson.encode(job))
+      redis.call('RPUSH', KEYS[3], id)
+    end
+    recuperados = recuperados + 1
+  end
+end
+return recuperados
+`;
+
 export interface RedisComScripts extends Redis {
   filaEnfileirar(
     chaveIdem: string,
@@ -129,6 +160,14 @@ export interface RedisComScripts extends Redis {
     limite: string,
   ): Promise<number>;
   filaCompletar(processando: string, chaveJob: string, id: string): Promise<number>;
+  filaRecuperar(
+    processando: string,
+    prontos: string,
+    dlq: string,
+    prefixoJob: string,
+    agora: string,
+    limite: string,
+  ): Promise<number>;
   filaFalhar(
     processando: string,
     chaveJob: string,
@@ -146,5 +185,6 @@ export function registrarScripts(redis: Redis): RedisComScripts {
   redis.defineCommand('filaPromover', { numberOfKeys: 3, lua: PROMOVER });
   redis.defineCommand('filaCompletar', { numberOfKeys: 2, lua: COMPLETAR });
   redis.defineCommand('filaFalhar', { numberOfKeys: 4, lua: FALHAR });
+  redis.defineCommand('filaRecuperar', { numberOfKeys: 4, lua: RECUPERAR });
   return redis as RedisComScripts;
 }

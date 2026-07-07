@@ -55,6 +55,7 @@ export class Worker {
     while (this.rodando) {
       try {
         await this.fila.promover();
+        await this.fila.recuperarExpirados();
         const job = await this.fila.reservar(this.leaseMs);
         if (!job) {
           await dormir(this.intervaloVazioMs);
